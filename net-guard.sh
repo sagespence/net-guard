@@ -342,10 +342,13 @@ age() {  # age STAMP: seconds since STAMP, or a number past every limit if it ca
 # Kept, it only ever leaves your own pick alone. That checksum can't see a line moved between the
 # two files, so any other record in that form could leave a choice the moved line changed; it is
 # decided fresh. install.sh asks before it keeps one. Its times were taken from the date and
-# can't be verified, so a hand change with a time limit (on hidden Wi-Fi) ends here.
+# can't be verified, so a kept hand change is timed from now: where it has a time limit (untrusted
+# Wi-Fi whose name is hidden or whose router hardware can't be read) it lasts MANUAL_MAX from this
+# check, as a hand change made now would.
 if [ "$last" != "$key" ] && { [ "$mode" = manual ] || { [ "$current" != "$applied" ] && [ "$current" != "$pending" ]; }; } \
    && [ "$last" = "$ssid|$router|$(printf '%s%s' "$conf_text" "$trusted_text" | cksum | tr -d ' \t')" ]; then
   last=$key
+  [ "$mode" = manual ] && since=$stamp
   [ -z "$DRY" ] && printf '%s\n' "$key" "$mode" "$applied" "$lastmac" "$since" "$pending" "$pending_at" "$warned" > "$STATE"
 fi
 

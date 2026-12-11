@@ -469,7 +469,9 @@ IB="$WORK/ibin"; LC="$WORK/lc"; mkdir -p "$IB"
 cat > "$IB/launchctl" <<'EOF'
 #!/bin/bash
 # Stand-in launchctl. Files in $LC: loaded (the job is loaded), print-error (launchd can't be
-# asked), bootstrap-fails (how many bootstrap calls fail before one works), calls (a log).
+# asked), bootstrap-fails (how many bootstrap calls fail before one works), calls (a log),
+# bootout-writes (on bootout, copied over the last-Wi-Fi record, as if the running copy wrote it
+# just before it was unloaded), bootout-removes (on bootout, the record is removed).
 LC="$(dirname "$0")/../lc"; echo "$*" >> "$LC/calls"
 case "$1" in
   print)
@@ -479,7 +481,12 @@ case "$1" in
     fi
     [ -f "$LC/loaded" ] && exit 0
     echo "Could not find service \"local.net-guard\" in domain" >&2; exit 113 ;;
-  bootout) rm -f "$LC/loaded"; exit 0 ;;
+  bootout)
+    if [ -f "$LC/bootout-writes" ]; then
+      mkdir -p "$LC/../ihome/.config/net-guard"; cp "$LC/bootout-writes" "$LC/../ihome/.config/net-guard/last-wifi"
+    fi
+    [ -f "$LC/bootout-removes" ] && rm -f "$LC/../ihome/.config/net-guard/last-wifi"
+    rm -f "$LC/loaded"; exit 0 ;;
   bootstrap)
     n=$(cat "$LC/bootstrap-fails" 2>/dev/null || echo 0)
     if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$LC/bootstrap-fails"; echo "Bootstrap failed: 5" >&2; exit 5; fi
@@ -546,6 +553,36 @@ if [ "$(uname)" = Darwin ] && [ -x /Applications/Tailscale.app/Contents/MacOS/Ta
   ireset; mkdir -p "$(dirname "$ISTATE")"; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"; itty ""
   check "install: record from an early version, Return with no answer: decides from the settings" \
     "$rc|$([ -e "$ISTATE" ] && echo state)|$(count 'decide from your settings now (d)' "$WORK/iout")" "0||1"
+  # Sol round 13, FIX: the answer must apply to the record shown. The running copy writes a new
+  # record just before it is unloaded: asked again (terminal), or everything put back (no terminal).
+  NEWREC='Cafe Wi-Fi|10.0.0.1|1234567890'
+  ireset; irun install; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"
+  printf '%s\nmanual\nnone\n\n7\n\n0\n' "$NEWREC" > "$LC/bootout-writes"; itty $'k\nd'
+  check "install: record replaced after k, before set-aside: asked again, d sets the new one aside" \
+    "$rc|$(count 'Asking again' "$WORK/iout")|$(count 'Cafe Wi-Fi' "$WORK/iout")|$([ -e "$ISTATE" ] && echo state)|$([ -f "$LC/loaded" ] && echo loaded)" \
+    "0|1|1||loaded"
+  ireset; irun install; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"
+  printf '%s\nmanual\nnone\n\n7\n\n0\n' "$NEWREC" > "$LC/bootout-writes"; before=$(cksum < "$LC/bootout-writes")
+  irun install
+  check "install: record replaced while installing, no terminal: previous install back, record left, says so" \
+    "$rc|$([ "$(cksum < "$ISTATE" 2>/dev/null)" = "$before" ] && echo same)|$(count 'changed while installing' "$WORK/iout")|$(count 'back and running' "$WORK/iout")" \
+    "1|same|1|1"
+  # No record at the check, one written just before unloading: asked about it then.
+  ireset; irun install; printf '%s\nmanual\nnone\n\n7\n\n0\n' "$NEWREC" > "$LC/bootout-writes"; itty d
+  check "install: record written after the check, before unloading: asked, d sets it aside" \
+    "$rc|$(count 'Asking again' "$WORK/iout")|$([ -e "$ISTATE" ] && echo state)|$([ -f "$LC/loaded" ] && echo loaded)" "0|1||loaded"
+  # Control: the same bytes written again on unloading are the record shown: not asked again, kept.
+  ireset; irun install; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"; cp "$ISTATE" "$LC/bootout-writes"
+  before=$(cksum < "$ISTATE"); itty k
+  check "install: same record written again on unloading: not asked again, kept" \
+    "$rc|$(count 'Asking again' "$WORK/iout")|$([ "$(cksum < "$ISTATE" 2>/dev/null)" = "$before" ] && echo same)" "0|0|same"
+  check "install: k says how long a kept hand pick lasts where it has a time limit" \
+    "$(count 'lasts an hour, from the first check' "$WORK/iout")" "1"
+  # The record shown is gone after unloading: nothing to keep or set aside, the install goes on.
+  ireset; irun install; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"; touch "$LC/bootout-removes"; irun install
+  check "install: record gone after unloading, no terminal: installed, nothing set aside, no question again" \
+    "$rc|$([ -e "$ISTATE" ] && echo state)|$(count 'changed while installing' "$WORK/iout")|$([ -f "$LC/loaded" ] && echo loaded)" "0||0|loaded"
+  rm -f "$LC/bootout-writes" "$LC/bootout-removes"
   # Decided, but the new copy won't load: the record is put back with the previous install.
   ireset; irun install; echo "old copy" > "$IBIN"; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"
   before=$(cksum < "$ISTATE"); echo 3 > "$LC/bootstrap-fails"; irun install
@@ -1057,18 +1094,29 @@ reset; select_node "$HOME_IP"
 printf '%s\nmanual\n%s\n\n%s\n\n0\n' "$(legacy_key "Home Wi-Fi" 192.168.1.1)" "$HOME_IP" "$(date +%s)" > "$WORK/conf/last-wifi"
 echo "Old Cafe" >> "$WORK/conf/trusted.txt"; run "Home Wi-Fi" 192.168.1.1
 check "record from the version before, settings edited since: decided fresh" "$(sel)|$(st 2)" "|done"
-# A hand change on hidden Wi-Fi from the version before was timed on the date: it ends, decided fresh.
+# Sol round 13, BLOCKER: a kept hand change on hidden Wi-Fi from the version before was timed on the
+# date, which can't be verified; ended at once, an explicit k at the installer was undone on the first
+# check. It is timed from that check: kept for MANUAL_MAX, then decided fresh.
 reset; printf '%s\nmanual\nnone\n\n%s\n\n0\n' "$(legacy_key "<redacted>" 192.168.1.1)" "$(date +%s)" > "$WORK/conf/last-wifi"
-run "<redacted>" 192.168.1.1
-check "record from the version before, hidden Wi-Fi hand change: time can't be verified, decided fresh" \
-  "$(sel)|$(st 2)" "$HOME_IP|done"
-# The same, but the first run changes nothing (Tailscale changed while it decided), so only the rewritten
-# record is left: its time still can't be verified, so the next run decides fresh too.
+run "<redacted>" 192.168.1.1; c1="$(calls)|$(sel)|$(st 2)|$(st 5 | grep -c "^$BOOT:")"
+age_manual; run "<redacted>" 192.168.1.1
+check "record from the version before, hidden Wi-Fi hand change (off): kept from the first check, fresh after MANUAL_MAX" \
+  "$c1|$(sel)|$(st 2)" "||manual|1|$HOME_IP|done"
+# The same on named untrusted Wi-Fi whose router hardware can't be read.
+reset; printf '%s\nmanual\nnone\n\n%s\n\n0\n' "$(legacy_key "Airport Free WiFi" 10.0.0.1)" "$(date +%s)" > "$WORK/conf/last-wifi"
+run "Airport Free WiFi" 10.0.0.1; c1="$(calls)|$(sel)|$(st 2)"
+run "Airport Free WiFi" 10.0.0.1; c2="$(calls)|$(st 2)"
+age_manual; run "Airport Free WiFi" 10.0.0.1
+check "record from the version before, untrusted Wi-Fi, router hardware unreadable, hand change (off): kept, fresh after MANUAL_MAX" \
+  "$c1|$c2|$(sel)|$(st 2)" "||manual||manual|$HOME_IP|done"
+# The first run changes nothing (Tailscale changed while it decided), so only the rewritten record is
+# left: it carries the time of that first check, so the next run keeps it too, until MANUAL_MAX.
 reset; printf '%s\nmanual\nnone\n\n%s\n\n0\n' "$(legacy_key "<redacted>" 192.168.1.1)" "$(date +%s)" > "$WORK/conf/last-wifi"
 echo "2 $OTHER_IP" > "$WORK/flip"; run "<redacted>" 192.168.1.1; c1="$(calls)|$(st 2)"; rm "$WORK/flip"
-select_node ""; run "<redacted>" 192.168.1.1
-check "record from the version before, hidden Wi-Fi hand change, first run changes nothing: next run decides fresh" \
-  "$c1|$(sel)|$(st 2)" "|manual|$HOME_IP|done"
+select_node ""; run "<redacted>" 192.168.1.1; c2="$(calls)|$(sel)|$(st 2)"
+age_manual; run "<redacted>" 192.168.1.1
+check "record from the version before, hidden Wi-Fi hand change, first run changes nothing: kept, fresh after MANUAL_MAX" \
+  "$c1|$c2|$(sel)|$(st 2)" "|manual|||manual|$HOME_IP|done"
 # Sol round 11, BLOCKER: that checksum can't see a line moved between the two files, so only a hand
 # change in the older form is kept; any other record in it is decided fresh. A watched change (unsure,
 # with a cut-off change pending) is decided fresh: turned on, nothing pending carried over.
@@ -1102,9 +1150,8 @@ printf '%s\nmanual\nnone\n\n%s\n\n0\n' "$(legacy_key "Home Wi-Fi" 192.168.1.1)" 
 run "Home Wi-Fi" 192.168.9.1
 check "record from the version before, hand change, same name on another router: not carried, turned on" \
   "$(calls)|$(st 2)" "set --exit-node=$HOME_IP;|done"
-# The two above end on untrusted Wi-Fi, where an older-form hand change ends anyway (its time can't be
-# verified), so they pass whether or not the name and router are checked. On trusted Wi-Fi a kept hand
-# change has no time limit: a hand pick of "on" made elsewhere would stay on. Decided fresh: turned off.
+# The same on trusted Wi-Fi, where a kept hand change has no time limit: a hand pick of "on" made
+# elsewhere would stay on. Decided fresh: turned off.
 reset; select_node "$HOME_IP"
 printf '%s\nmanual\n%s\n\n%s\n\n0\n' "$(legacy_key "Airport Free WiFi" 10.0.0.1)" "$HOME_IP" "$(date +%s)" > "$WORK/conf/last-wifi"
 run "Home Wi-Fi" 192.168.1.1

@@ -50,7 +50,10 @@ fi
 # that Wi-Fi is trusted. Ask whether to keep it (net-guard then keeps it only if it was a hand pick)
 # or let net-guard decide from the settings now. No terminal to ask: decide. Nothing changes yet;
 # the record is set aside after the running copy is unloaded, so that copy can't write it again.
+# A copy of the record as shown is kept, and after unloading the record must still match it byte
+# for byte, so the answer can't apply to a record you weren't shown.
 STATE="$CONF/last-wifi"
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 older_form() {  # older_form FILE: line 1 ends in the joined checksum (digits only)
   local first last
   first=$(sed -n 1p "$1" 2>/dev/null) || return 1
@@ -60,15 +63,17 @@ older_form() {  # older_form FILE: line 1 ends in the joined checksum (digits on
   return 0
 }
 old_state=""
-if older_form "$STATE"; then
-  wifi=$(sed -n 1p "$STATE"); wifi=${wifi%|*}; wifi=${wifi%|*}
+on_fail=die  # rollback once the running copy is unloaded
+ask_record() {  # shows the record in $STATE, asks k or d, sets old_state; copies it to $tmp/shown
+  local wifi ans=""
+  cp -p "$STATE" "$tmp/shown" || "$on_fail" "could not read $STATE"
+  wifi=$(sed -n 1p "$tmp/shown"); wifi=${wifi%|*}; wifi=${wifi%|*}
   wifi=$(printf '%s' "$wifi" | LC_ALL=C tr -cd '[:print:]')
   [ "$wifi" = "<redacted>" ] && wifi="(name hidden)"
   echo "Found a record from an earlier version of net-guard for the Wi-Fi \"$wifi\"."
   echo "If you picked the exit node by hand there, the new version can keep your pick. It can't check"
   echo "that your settings still say the same about that Wi-Fi: a line moved between config and"
   echo "trusted.txt since then could have changed whether it is trusted."
-  ans=""
   if [ -t 0 ]; then
     printf 'Keep your pick (k), or let net-guard decide from your settings now (d)? [d] '
     read -r ans || ans=""
@@ -76,13 +81,16 @@ if older_form "$STATE"; then
     echo "No terminal to ask, so net-guard will decide from your settings."
   fi
   case "$ans" in
-    k|K|keep) echo "Keeping it: net-guard keeps it only if it was a hand pick." ;;
+    k|K|keep)
+      old_state=""
+      echo "Keeping it: net-guard keeps it only if it was a hand pick. If that Wi-Fi is untrusted and its"
+      echo "name is hidden or its router can't be read, a hand pick there lasts an hour, from the first check." ;;
     *) old_state=yes; echo "net-guard will decide from your settings." ;;
   esac
-fi
+}
+older_form "$STATE" && ask_record
 
 # --- stage ---
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 cp net-guard.sh "$tmp/net-guard.sh"; chmod 755 "$tmp/net-guard.sh"
 # Built with plistlib so any path is written correctly, then checked with plutil.
 "$PY" - "$tmp/plist" "$LABEL" "$BIN" <<'EOF'
@@ -135,6 +143,22 @@ rollback() {  # rollback REASON
   exit 1
 }
 
+# The running copy is unloaded now, so the record can't change again. If it differs from the one
+# shown (or one appeared after the check), ask again on a terminal; with no terminal, put everything
+# back and say so: no answer was given for that record.
+on_fail=rollback
+if [ -f "$tmp/shown" ]; then cmp -s "$STATE" "$tmp/shown" && changed="" || changed=yes
+else older_form "$STATE" && changed=yes || changed=""; fi
+if [ -n "$changed" ]; then
+  if ! older_form "$STATE"; then
+    old_state=""  # the earlier version's record is gone: nothing to keep or set aside
+  elif [ -t 0 ]; then
+    echo "The Wi-Fi record changed after it was checked (the running copy wrote a new one). Asking again:"
+    ask_record
+  else
+    rollback "the Wi-Fi record from the earlier version changed while installing (the running copy wrote a new one); nothing was installed. Run install.sh again."
+  fi
+fi
 # Decide from the settings: set the earlier version's record aside (put back if this install fails).
 if [ -n "$old_state" ] && older_form "$STATE"; then
   mv "$STATE" "$tmp/old-state" || rollback "could not set aside $STATE"

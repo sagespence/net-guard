@@ -37,7 +37,7 @@ cd net-guard
 ./install.sh
 ```
 
-If it finds a record left by an early, unreleased version of net-guard, it asks whether to keep an exit node you picked by hand there or let net-guard decide from your settings. With no answer, or no terminal, it decides from your settings.
+If it finds a record left by an early, unreleased version of net-guard, it asks whether to keep an exit node you picked by hand there or let net-guard decide from your settings. With no answer, or no terminal, it decides from your settings. A kept hand pick follows the hour limit above, counted from net-guard's first check after the install. If that record changes while the installer runs (the running copy wrote a new one), it asks again; with no terminal it puts the previous install back and stops.
 
 It does nothing until you set your exit node. Then:
 
