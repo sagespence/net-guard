@@ -3,10 +3,11 @@
 # examples (never overwrites yours) and loads a LaunchAgent that runs it when macOS reports a
 # connection change and every 2 minutes.
 # Input: none, except one question (k or d, on the terminal) when it finds a record left by an
-# early, unreleased version. Output: installed files and a loaded LaunchAgent; prints the next steps.
+# early, unreleased version (with no terminal to ask, it stops there, nothing changed). Output: installed files and a loaded LaunchAgent; prints the next steps.
 # Why this approach: everything is checked and staged first, so a failed check changes
-# nothing. Once the running copy is unloaded, every failure goes through rollback(), which puts
-# the previous install back and says whether it is running again.
+# nothing. Once the running copy is unloaded, every failure, and an interrupt (Ctrl-C) until the new
+# copy is loaded, goes through rollback(), which puts the previous install back and says whether it
+# is running again.
 set -euo pipefail
 cd "$(dirname "$0")"
 LABEL=local.net-guard
@@ -48,7 +49,8 @@ fi
 # settings files joined. That checksum can't see a line moved between config and trusted.txt, so a
 # hand-picked exit node carried over from such a record could outlive an edit that changed whether
 # that Wi-Fi is trusted. Ask whether to keep it (net-guard then keeps it only if it was a hand pick)
-# or let net-guard decide from the settings now. No terminal to ask: decide. Nothing changes yet;
+# or let net-guard decide from the settings now. No terminal to ask: stop here, nothing changed,
+# since keeping or undoing a hand pick is the user's call. Nothing changes yet;
 # the record is set aside after the running copy is unloaded, so that copy can't write it again.
 # A copy of the record as shown is kept, and after unloading the record must still match it byte
 # for byte, so the answer can't apply to a record you weren't shown.
@@ -78,13 +80,14 @@ ask_record() {  # shows the record in $STATE, asks k or d, sets old_state; copie
     printf 'Keep your pick (k), or let net-guard decide from your settings now (d)? [d] '
     read -r ans || ans=""
   else
-    echo "No terminal to ask, so net-guard will decide from your settings."
+    "$on_fail" "no terminal to ask about that record, so nothing was installed. Run install.sh in Terminal to answer."
   fi
   case "$ans" in
     k|K|keep)
       old_state=""
       echo "Keeping it: net-guard keeps it only if it was a hand pick. If that Wi-Fi is untrusted and its"
-      echo "name is hidden or its router can't be read, a hand pick there lasts an hour, from the first check." ;;
+      echo "name is hidden or its router can't be read, a hand pick there lasts an hour, from the first check"
+      echo "(or ends at that check, if the Mac's clock can't be read then)." ;;
     *) old_state=yes; echo "net-guard will decide from your settings." ;;
   esac
 }
@@ -115,13 +118,10 @@ mkdir -p "$HOME/.local/bin" "$CONF" "$HOME/Library/LaunchAgents"
 [ -f "$BIN" ] && cp -p "$BIN" "$tmp/old-bin"
 [ -f "$PLIST" ] && cp -p "$PLIST" "$tmp/old-plist"
 
-if [ -n "$was_loaded" ]; then
-  err=$(launchctl bootout "$DOMAIN/$LABEL" 2>&1) || die "could not unload the running copy: $err (nothing changed)"
-fi
-
-# From here on the old copy is unloaded, so any failure puts the previous install back and
-# says whether it is running again.
+# Once the old copy is unloaded (below), any failure puts the previous install back and says
+# whether it is running again.
 rollback() {  # rollback REASON
+  trap '' INT TERM HUP  # a second Ctrl-C can't cut the restore short
   echo "install: $1" >&2
   local ok=yes e
   if [ -f "$tmp/old-bin" ]; then cp -p "$tmp/old-bin" "$BIN" || ok=""; else rm -f "$BIN" || ok=""; fi
@@ -143,6 +143,13 @@ rollback() {  # rollback REASON
   exit 1
 }
 
+if [ -n "$was_loaded" ]; then
+  err=$(launchctl bootout "$DOMAIN/$LABEL" 2>&1) || die "could not unload the running copy: $err (nothing changed)"
+fi
+# From here until the new copy is loaded nothing guards Wi-Fi changes, so an interrupt (Ctrl-C at the
+# question below, a closed terminal) puts the previous install back too, instead of leaving it unloaded.
+trap 'rollback "stopped before the new copy was loaded (interrupted); nothing was installed"' INT TERM HUP
+
 # The running copy is unloaded now, so the record can't change again. If it differs from the one
 # shown (or one appeared after the check), ask again on a terminal; with no terminal, put everything
 # back and say so: no answer was given for that record.
@@ -151,9 +158,13 @@ if [ -f "$tmp/shown" ]; then cmp -s "$STATE" "$tmp/shown" && changed="" || chang
 else older_form "$STATE" && changed=yes || changed=""; fi
 if [ -n "$changed" ]; then
   if ! older_form "$STATE"; then
-    old_state=""  # the earlier version's record is gone: nothing to keep or set aside
+    old_state=""  # no record in the earlier form now (removed, or rewritten in the current form): nothing to keep or set aside
   elif [ -t 0 ]; then
-    echo "The Wi-Fi record changed after it was checked (the running copy wrote a new one). Asking again:"
+    if [ -f "$tmp/shown" ]; then
+      echo "The Wi-Fi record changed after it was checked (the running copy wrote a new one). Asking again:"
+    else
+      echo "A Wi-Fi record from the earlier version was written after the check (by the running copy). Asking about it:"
+    fi
     ask_record
   else
     rollback "the Wi-Fi record from the earlier version changed while installing (the running copy wrote a new one); nothing was installed. Run install.sh again."
@@ -168,7 +179,7 @@ mv "$tmp/plist" "$PLIST" || rollback "could not write $PLIST"
 
 # launchd can take a moment to let go of an unloaded copy, so try three times.
 for try in 1 2 3; do
-  if err=$(launchctl bootstrap "$DOMAIN" "$PLIST" 2>&1); then break; fi
+  if err=$(launchctl bootstrap "$DOMAIN" "$PLIST" 2>&1); then trap - INT TERM HUP; break; fi
   [ "$try" = 3 ] && rollback "could not load $PLIST: $err"
   sleep 2
 done

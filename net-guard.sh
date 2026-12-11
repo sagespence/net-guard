@@ -344,12 +344,20 @@ age() {  # age STAMP: seconds since STAMP, or a number past every limit if it ca
 # decided fresh. install.sh asks before it keeps one. Its times were taken from the date and
 # can't be verified, so a kept hand change is timed from now: where it has a time limit (untrusted
 # Wi-Fi whose name is hidden or whose router hardware can't be read) it lasts MANUAL_MAX from this
-# check, as a hand change made now would.
+# check, as a hand change made now would (if the Mac's clock can't be read now, stamp is 0, which
+# counts as expired: it ends at this check). When the router hardware is read now, was recorded, and
+# differs, it is another Wi-Fi with the same name and router address: that Wi-Fi is decided fresh,
+# and the record is removed rather than rewritten, so a check that stops before saving can't leave
+# it (freshly timed) for a later check that can't read the hardware.
 if [ "$last" != "$key" ] && { [ "$mode" = manual ] || { [ "$current" != "$applied" ] && [ "$current" != "$pending" ]; }; } \
    && [ "$last" = "$ssid|$router|$(printf '%s%s' "$conf_text" "$trusted_text" | cksum | tr -d ' \t')" ]; then
-  last=$key
-  [ "$mode" = manual ] && since=$stamp
-  [ -z "$DRY" ] && printf '%s\n' "$key" "$mode" "$applied" "$lastmac" "$since" "$pending" "$pending_at" "$warned" > "$STATE"
+  if [ -n "$mac" ] && [ -n "$lastmac" ] && [ "$mac" != "$lastmac" ]; then
+    [ -z "$DRY" ] && rm -f "$STATE"
+  else
+    last=$key
+    [ "$mode" = manual ] && since=$stamp
+    [ -z "$DRY" ] && printf '%s\n' "$key" "$mode" "$applied" "$lastmac" "$since" "$pending" "$pending_at" "$warned" > "$STATE"
+  fi
 fi
 
 # Same Wi-Fi connection as last time? Same key, and no different router hardware.

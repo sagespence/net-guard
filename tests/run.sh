@@ -483,7 +483,8 @@ case "$1" in
     echo "Could not find service \"local.net-guard\" in domain" >&2; exit 113 ;;
   bootout)
     if [ -f "$LC/bootout-writes" ]; then
-      mkdir -p "$LC/../ihome/.config/net-guard"; cp "$LC/bootout-writes" "$LC/../ihome/.config/net-guard/last-wifi"
+      mkdir -p "$LC/../ihome/.config/net-guard"; rm -f "$LC/../ihome/.config/net-guard/last-wifi"
+      cp "$LC/bootout-writes" "$LC/../ihome/.config/net-guard/last-wifi"
     fi
     [ -f "$LC/bootout-removes" ] && rm -f "$LC/../ihome/.config/net-guard/last-wifi"
     rm -f "$LC/loaded"; exit 0 ;;
@@ -510,6 +511,18 @@ irun() {  # irun install|uninstall  -> $rc, output in $WORK/iout (no terminal: s
 # itty ANSWER: install on a terminal (script(1) gives it one) that types ANSWER and Return.
 itty() {
   { printf '%s\n' "$1"; /bin/sleep 4; } | HOME="$WORK/ihome" PATH="$IPATH" script -q /dev/null bash "$HERE/install.sh" > "$WORK/iout" 2>&1
+  rc=$?
+}
+# itty_int ANSWER: the same, then Ctrl-C (typed on that terminal, so the installer gets SIGINT) once the
+# stand-in launchctl has unloaded the running copy (up to 20 s), plus 1 s so the second question is up.
+# SIGINT is set back to its default first (perl, before exec): a suite run in the background starts with
+# SIGINT ignored, bash can't trap a signal ignored on entry, and a user's Terminal doesn't ignore it.
+itty_int() {
+  { printf '%s\n' "$1"
+    for w in $(seq 1 200); do grep -q '^bootout' "$LC/calls" 2>/dev/null && break; /bin/sleep 0.1; done
+    /bin/sleep 1; printf '\003'; /bin/sleep 3; } \
+    | HOME="$WORK/ihome" PATH="$IPATH" script -q /dev/null /usr/bin/perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' \
+      bash "$HERE/install.sh" > "$WORK/iout" 2>&1
   rc=$?
 }
 IBIN="$WORK/ihome/.local/bin/net-guard.sh"; IPLIST="$WORK/ihome/Library/LaunchAgents/local.net-guard.plist"
@@ -539,12 +552,15 @@ if [ "$(uname)" = Darwin ] && [ -x /Applications/Tailscale.app/Contents/MacOS/Ta
     "1|old copy|loaded|0|1"
   # Sol round 12, BLOCKER 2: a record from an early version (one checksum of both files joined) can
   # keep a hand pick that a line moved between config and trusted.txt made stale. The installer asks;
-  # no terminal, or no answer, decides from the settings (the record is set aside).
+  # no answer decides from the settings (the record is set aside). Sol round 13 and 14: with no
+  # terminal it stops before unloading, nothing changed (keeping or undoing a hand pick is the user's).
   rm "$LC/print-error"; ISTATE="$WORK/ihome/.config/net-guard/last-wifi"
   OLDREC='Home Wi-Fi|192.168.1.1|2440996494'
-  ireset; mkdir -p "$(dirname "$ISTATE")"; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"; irun install
-  check "install: record from an early version, no terminal: decides from the settings, record set aside" \
-    "$rc|$([ -e "$ISTATE" ] && echo state)|$(count 'No terminal to ask' "$WORK/iout")|$([ -f "$LC/loaded" ] && echo loaded)" "0||1|loaded"
+  ireset; irun install; echo "old copy" > "$IBIN"; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"
+  before=$(cksum < "$ISTATE"); : > "$LC/calls"; irun install
+  check "install: record from an early version, no terminal: stops before unloading, nothing changed, says to use Terminal" \
+    "$rc|$(cat "$IBIN")|$([ "$(cksum < "$ISTATE" 2>/dev/null)" = "$before" ] && echo same)|$(count 'Run install.sh in Terminal' "$WORK/iout")|$(count bootout "$LC/calls")|$([ -f "$LC/loaded" ] && echo loaded)" \
+    "1|old copy|same|1|0|loaded"
   ireset; mkdir -p "$(dirname "$ISTATE")"; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"
   before=$(cksum < "$ISTATE"); itty k
   check "install: record from an early version, answered k: kept as it was" \
@@ -561,31 +577,51 @@ if [ "$(uname)" = Darwin ] && [ -x /Applications/Tailscale.app/Contents/MacOS/Ta
   check "install: record replaced after k, before set-aside: asked again, d sets the new one aside" \
     "$rc|$(count 'Asking again' "$WORK/iout")|$(count 'Cafe Wi-Fi' "$WORK/iout")|$([ -e "$ISTATE" ] && echo state)|$([ -f "$LC/loaded" ] && echo loaded)" \
     "0|1|1||loaded"
+  # Opus round 14, NOTE 1: the other order. A d at the first ask must not carry over a k at the second.
   ireset; irun install; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"
+  printf '%s\nmanual\nnone\n\n7\n\n0\n' "$NEWREC" > "$LC/bootout-writes"; before=$(cksum < "$LC/bootout-writes"); itty $'d\nk'
+  check "install: d first, record replaced, k the second time: the new record is kept, not set aside" \
+    "$rc|$(count 'Asking again' "$WORK/iout")|$([ "$(cksum < "$ISTATE" 2>/dev/null)" = "$before" ] && echo same)|$([ -f "$LC/loaded" ] && echo loaded)" \
+    "0|1|same|loaded"
+  # Sol round 14, BLOCKER 1: Ctrl-C at the second ask (after unloading) put nothing back, so net-guard
+  # stayed unloaded until the next login. Now it puts the previous install back and running.
+  ireset; irun install; echo "old copy" > "$IBIN"; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"; : > "$LC/calls"
+  printf '%s\nmanual\nnone\n\n7\n\n0\n' "$NEWREC" > "$LC/bootout-writes"; before=$(cksum < "$LC/bootout-writes"); itty_int k
+  check "install: Ctrl-C at the second ask: previous install back and running, record left as written" \
+    "$rc|$(cat "$IBIN")|$([ -f "$LC/loaded" ] && echo loaded)|$(count 'back and running' "$WORK/iout")|$(count 'interrupted' "$WORK/iout")|$([ "$(cksum < "$ISTATE" 2>/dev/null)" = "$before" ] && echo same)" \
+    "1|old copy|loaded|1|1|same"
+  # Opus round 14, NOTE 3: the record can't be copied at the second ask (the copy made at the first is
+  # read-only): after unloading that goes through rollback, so the previous install is back and running.
+  ireset; irun install; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"; chmod 444 "$ISTATE"
+  printf '%s\nmanual\nnone\n\n7\n\n0\n' "$NEWREC" > "$LC/bootout-writes"; itty k
+  check "install: record can't be copied at the second ask: previous install back and running" \
+    "$rc|$(count 'could not read' "$WORK/iout")|$(count 'back and running' "$WORK/iout")|$([ -f "$LC/loaded" ] && echo loaded)" "1|1|1|loaded"
+  # No terminal, no record at the check, one written while installing: no answer for it, everything put back.
+  ireset; irun install
   printf '%s\nmanual\nnone\n\n7\n\n0\n' "$NEWREC" > "$LC/bootout-writes"; before=$(cksum < "$LC/bootout-writes")
   irun install
-  check "install: record replaced while installing, no terminal: previous install back, record left, says so" \
+  check "install: record written while installing, no terminal: previous install back, record left, says so" \
     "$rc|$([ "$(cksum < "$ISTATE" 2>/dev/null)" = "$before" ] && echo same)|$(count 'changed while installing' "$WORK/iout")|$(count 'back and running' "$WORK/iout")" \
     "1|same|1|1"
   # No record at the check, one written just before unloading: asked about it then.
   ireset; irun install; printf '%s\nmanual\nnone\n\n7\n\n0\n' "$NEWREC" > "$LC/bootout-writes"; itty d
-  check "install: record written after the check, before unloading: asked, d sets it aside" \
-    "$rc|$(count 'Asking again' "$WORK/iout")|$([ -e "$ISTATE" ] && echo state)|$([ -f "$LC/loaded" ] && echo loaded)" "0|1||loaded"
+  check "install: record written after the check, before unloading: asked about it (not 'again'), d sets it aside" \
+    "$rc|$(count 'Asking about it' "$WORK/iout")|$(count 'Asking again' "$WORK/iout")|$([ -e "$ISTATE" ] && echo state)|$([ -f "$LC/loaded" ] && echo loaded)" "0|1|0||loaded"
   # Control: the same bytes written again on unloading are the record shown: not asked again, kept.
   ireset; irun install; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"; cp "$ISTATE" "$LC/bootout-writes"
   before=$(cksum < "$ISTATE"); itty k
   check "install: same record written again on unloading: not asked again, kept" \
     "$rc|$(count 'Asking again' "$WORK/iout")|$([ "$(cksum < "$ISTATE" 2>/dev/null)" = "$before" ] && echo same)" "0|0|same"
-  check "install: k says how long a kept hand pick lasts where it has a time limit" \
-    "$(count 'lasts an hour, from the first check' "$WORK/iout")" "1"
+  check "install: k says how long a kept hand pick lasts where it has a time limit, and when it ends at once" \
+    "$(count 'lasts an hour, from the first check' "$WORK/iout")|$(count "ends at that check, if the Mac's clock can't be read" "$WORK/iout")" "1|1"
   # The record shown is gone after unloading: nothing to keep or set aside, the install goes on.
-  ireset; irun install; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"; touch "$LC/bootout-removes"; irun install
-  check "install: record gone after unloading, no terminal: installed, nothing set aside, no question again" \
-    "$rc|$([ -e "$ISTATE" ] && echo state)|$(count 'changed while installing' "$WORK/iout")|$([ -f "$LC/loaded" ] && echo loaded)" "0||0|loaded"
+  ireset; irun install; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"; touch "$LC/bootout-removes"; itty d
+  check "install: record gone after unloading: installed, nothing set aside, no question again" \
+    "$rc|$([ -e "$ISTATE" ] && echo state)|$(count 'Asking' "$WORK/iout")|$(count 'changed while installing' "$WORK/iout")|$([ -f "$LC/loaded" ] && echo loaded)" "0||0|0|loaded"
   rm -f "$LC/bootout-writes" "$LC/bootout-removes"
   # Decided, but the new copy won't load: the record is put back with the previous install.
   ireset; irun install; echo "old copy" > "$IBIN"; printf '%s\nmanual\nnone\n\n5\n\n0\n' "$OLDREC" > "$ISTATE"
-  before=$(cksum < "$ISTATE"); echo 3 > "$LC/bootstrap-fails"; irun install
+  before=$(cksum < "$ISTATE"); echo 3 > "$LC/bootstrap-fails"; itty d
   check "install: record set aside, new copy won't load: record put back with the previous install" \
     "$rc|$(cat "$IBIN")|$([ "$(cksum < "$ISTATE" 2>/dev/null)" = "$before" ] && echo same)|$(count 'back and running' "$WORK/iout")" \
     "1|old copy|same|1"
@@ -1109,14 +1145,33 @@ run "Airport Free WiFi" 10.0.0.1; c2="$(calls)|$(st 2)"
 age_manual; run "Airport Free WiFi" 10.0.0.1
 check "record from the version before, untrusted Wi-Fi, router hardware unreadable, hand change (off): kept, fresh after MANUAL_MAX" \
   "$c1|$c2|$(sel)|$(st 2)" "||manual||manual|$HOME_IP|done"
-# The first run changes nothing (Tailscale changed while it decided), so only the rewritten record is
-# left: it carries the time of that first check, so the next run keeps it too, until MANUAL_MAX.
+# The rewritten record carries the time of that first check; later checks leave it (they don't save), so
+# the hour doesn't restart at each one: line 5 is the same after the second check, fresh after MANUAL_MAX.
 reset; printf '%s\nmanual\nnone\n\n%s\n\n0\n' "$(legacy_key "<redacted>" 192.168.1.1)" "$(date +%s)" > "$WORK/conf/last-wifi"
-echo "2 $OTHER_IP" > "$WORK/flip"; run "<redacted>" 192.168.1.1; c1="$(calls)|$(st 2)"; rm "$WORK/flip"
-select_node ""; run "<redacted>" 192.168.1.1; c2="$(calls)|$(sel)|$(st 2)"
+run "<redacted>" 192.168.1.1; c1="$(calls)|$(st 2)"; s1=$(st 5)
+run "<redacted>" 192.168.1.1; c2="$(calls)|$(sel)|$(st 2)|$([ "$(st 5)" = "$s1" ] && echo same5)"
 age_manual; run "<redacted>" 192.168.1.1
-check "record from the version before, hidden Wi-Fi hand change, first run changes nothing: kept, fresh after MANUAL_MAX" \
-  "$c1|$c2|$(sel)|$(st 2)" "|manual|||manual|$HOME_IP|done"
+check "record from the version before, hidden Wi-Fi hand change: the second check doesn't restart its hour, fresh after MANUAL_MAX" \
+  "$c1|$c2|$(sel)|$(st 2)" "|manual|||manual|same5|$HOME_IP|done"
+# If the Mac's clock can't be read at that first check (here: no startup id), the kept hand change ends
+# there, as install.sh says: decided at the first check.
+reset; fakeboot ""; printf '%s\nmanual\nnone\n\n%s\n\n0\n' "$(legacy_key "<redacted>" 192.168.1.1)" "$(date +%s)" > "$WORK/conf/last-wifi"
+run "<redacted>" 192.168.1.1
+check "record from the version before, hidden Wi-Fi hand change, clock unreadable: decided at the first check" \
+  "$(calls)|$(sel)|$(st 2)" "set --exit-node=$HOME_IP;|$HOME_IP|done"
+# Sol round 14, BLOCKER 2: the same name and router address, but other router hardware: another Wi-Fi.
+# The first check there stops before saving (Tailscale can't be read at its last look); the next can't
+# read the router hardware. The record must not come back as a freshly timed hand pick: turned on.
+reset; printf '%s\nmanual\nnone\naa:bb:cc:00:00:01\n%s\n\n0\n' "$(legacy_key "Airport Free WiFi" 10.0.0.1)" "$(date +%s)" > "$WORK/conf/last-wifi"
+echo 2 > "$WORK/status-fail-at"; run "Airport Free WiFi" 10.0.0.1 aa:bb:cc:00:00:02; c1="$(calls)|$(sel)|$(count 'Tailscale changed while deciding' "$WORK/log")"
+rm "$WORK/status-fail-at"; run "Airport Free WiFi" 10.0.0.1
+check "record from the version before, other router hardware, first check stops before saving, next can't read it: turned on" \
+  "$c1|$(calls)|$(sel)|$(st 2)" "||1|set --exit-node=$HOME_IP;|$HOME_IP|done"
+# Control: the same record on the router hardware it was written on: kept (a hand pick, left off).
+reset; printf '%s\nmanual\nnone\naa:bb:cc:00:00:01\n%s\n\n0\n' "$(legacy_key "Airport Free WiFi" 10.0.0.1)" "$(date +%s)" > "$WORK/conf/last-wifi"
+run "Airport Free WiFi" 10.0.0.1 aa:bb:cc:00:00:01; run "Airport Free WiFi" 10.0.0.1
+check "record from the version before, same router hardware: kept, then kept with the hardware unreadable" \
+  "$(calls)|$(sel)|$(st 2)|$(st 4)" "||manual|aa:bb:cc:00:00:01"
 # Sol round 11, BLOCKER: that checksum can't see a line moved between the two files, so only a hand
 # change in the older form is kept; any other record in it is decided fresh. A watched change (unsure,
 # with a cut-off change pending) is decided fresh: turned on, nothing pending carried over.
