@@ -1,0 +1,3 @@
+# The Tailscale exit node to use on untrusted Wi-Fi, as shown by `tailscale status`:
+# its machine name, its full name (name.your-tailnet.ts.net) or its Tailscale IP.
+exit_node=my-exit-node

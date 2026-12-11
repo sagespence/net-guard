@@ -1,0 +1,6 @@
+# Wi-Fi names you trust, one per line, spelled exactly as macOS shows them.
+# On these your exit node is turned off (full speed). Any Wi-Fi not listed gets the exit node.
+# Trust goes by name alone: anyone can name a Wi-Fi "Home Wi-Fi", so list only names you'd
+# accept that risk for. Remove the # in front of a line to use it, for example:
+#Home Wi-Fi
+#Office Wi-Fi
